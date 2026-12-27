@@ -136,4 +136,62 @@ describe("provider normalization", () => {
     expect(bundles[0]?.initialPrompt).toBe("First cursor prompt");
     expect(bundles[0]?.initialPromptSource).toBe("cursor:cursorDiskKV:first-bubble");
   });
+
+  test("cursor indexes parent and subagent agent-transcript JSONL with full messages", async () => {
+    const root = await mkdtemp(join(tmpdir(), "threaddy-cursor-transcripts-"));
+    const threadId = "22222222-2222-2222-2222-222222222222";
+    const subId = "33333333-3333-3333-3333-333333333333";
+    const parentDir = join(root, "Users-test-Projects-demo", "agent-transcripts", threadId);
+    const subDir = join(parentDir, "subagents");
+    await mkdir(subDir, { recursive: true });
+    const parentPath = join(parentDir, `${threadId}.jsonl`);
+    const subPath = join(subDir, `${subId}.jsonl`);
+
+    await writeFile(
+      parentPath,
+      [
+        JSON.stringify({
+          role: "user",
+          message: { content: [{ type: "text", text: "<user_query>Ship portable packs</user_query>" }] },
+        }),
+        JSON.stringify({
+          role: "assistant",
+          message: {
+            content: [
+              { type: "text", text: "Working on it" },
+              { type: "tool_use", id: "tool-1", name: "Read", input: { path: "README.md" } },
+            ],
+          },
+        }),
+      ].join("\n"),
+    );
+    await writeFile(
+      subPath,
+      JSON.stringify({
+        role: "user",
+        message: { content: [{ type: "text", text: "<user_query>Research zip formats</user_query>" }] },
+      }) + "\n",
+    );
+
+    const listed = await cursorAdapter.listCandidates({
+      providerId: "cursor",
+      path: root,
+      status: "ok",
+    });
+    expect(listed.map((item) => item.path).sort()).toEqual([parentPath, subPath].sort());
+
+    const parentBundles = await cursorAdapter.parse(candidate(parentPath, root, "jsonl"));
+    expect(parentBundles).toHaveLength(1);
+    expect(parentBundles[0]?.title).toBe("Ship portable packs");
+    expect(parentBundles[0]?.initialPrompt).toBe("Ship portable packs");
+    expect(parentBundles[0]?.messages.length).toBe(3);
+    expect(parentBundles[0]?.capabilities.messages).toBe(true);
+    expect(parentBundles[0]?.flags.hasSubagents).toBe(true);
+
+    const subBundles = await cursorAdapter.parse(candidate(subPath, root, "jsonl"));
+    expect(subBundles).toHaveLength(1);
+    expect(subBundles[0]?.flags.isSubagent).toBe(true);
+    expect(subBundles[0]?.metadata.parentThreadId).toBe(threadId);
+    expect(subBundles[0]?.initialPrompt).toBe("Research zip formats");
+  });
 });

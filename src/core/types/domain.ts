@@ -41,6 +41,12 @@ export interface AppConfig {
   };
   excludes: string[];
   semanticSearch: SemanticSearchConfig;
+  packing: {
+    enabled: boolean;
+    outputDir: string;
+    debounceMs: number;
+    retain: number;
+  };
 }
 
 export interface DiscoveredRoot {

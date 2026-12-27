@@ -58,6 +58,20 @@ function readCodexPins(): ProviderPin[] {
   }
 }
 
+// Cursor workspaceStorage churns constantly while the app is open, and some
+// state.vscdb files are intermittently unreadable (locked / Bun SQLITE_CANTOPEN).
+// Log each path at most once per process so pin sync stays quiet.
+const loggedCursorDbFailures = new Set<string>();
+
+function openReadonlySqlite(dbPath: string): Database {
+  // Prefer a file: URI — Bun occasionally fails plain paths under Application Support.
+  try {
+    return new Database(`file:${encodeURI(dbPath)}?mode=ro`, { readonly: true });
+  } catch {
+    return new Database(dbPath, { readonly: true });
+  }
+}
+
 function readCursorPins(): ProviderPin[] {
   const base = join(homedir(), "Library", "Application Support", "Cursor", "User");
   const dbPaths = [
@@ -70,19 +84,31 @@ function readCursorPins(): ProviderPin[] {
   const composerIds = new Set<string>();
   for (const dbPath of dbPaths) {
     if (!existsSync(dbPath)) continue;
+    // Skip paths that already failed this process — Cursor keeps some workspace
+    // DBs locked/unreadable, and re-trying them on every pin-watch tick is noisy
+    // and useless.
+    if (loggedCursorDbFailures.has(dbPath)) continue;
     try {
-      const db = new Database(dbPath, { readonly: true });
-      const row = db
-        .query("SELECT value FROM ItemTable WHERE key = 'cursor/pinnedComposers'")
-        .get() as { value?: unknown } | null;
-      db.close();
-      if (!row?.value) continue;
-      const parsed = JSON.parse(String(row.value)) as unknown;
-      if (Array.isArray(parsed)) {
-        for (const id of parsed) if (typeof id === "string" && id) composerIds.add(id);
+      const db = openReadonlySqlite(dbPath);
+      try {
+        const row = db
+          .query("SELECT value FROM ItemTable WHERE key = 'cursor/pinnedComposers'")
+          .get() as { value?: unknown } | null;
+        if (!row?.value) continue;
+        const parsed = JSON.parse(String(row.value)) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const id of parsed) if (typeof id === "string" && id) composerIds.add(id);
+        }
+      } finally {
+        db.close();
       }
     } catch (error) {
-      logger.info("pins_cursor_read_failed", { dbPath, error: String(error) });
+      loggedCursorDbFailures.add(dbPath);
+      logger.info("pins_cursor_read_failed", {
+        dbPath,
+        error: String(error),
+        note: "skipping this path for the rest of the process",
+      });
     }
   }
 

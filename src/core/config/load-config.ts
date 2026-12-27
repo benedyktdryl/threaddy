@@ -54,6 +54,10 @@ function mergeConfig(base: AppConfig, override: Partial<AppConfig>): AppConfig {
       ...base.semanticSearch,
       ...(override.semanticSearch ?? {}),
     },
+    packing: {
+      ...base.packing,
+      ...(override.packing ?? {}),
+    },
   };
 }
 
@@ -96,6 +100,7 @@ export async function loadConfig(cwd: string): Promise<AppConfig> {
   config.providers.codex.roots = config.providers.codex.roots.map(expandHomePath);
   config.providers.claudeCode.roots = config.providers.claudeCode.roots.map(expandHomePath);
   config.providers.cursor.roots = config.providers.cursor.roots.map(expandHomePath);
+  config.packing.outputDir = expandHomePath(config.packing.outputDir);
 
   return config;
 }

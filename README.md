@@ -11,7 +11,8 @@ Threaddy indexes conversation threads from Claude Code, Codex, and Cursor into a
 - **Hybrid search** — full-text (FTS) over message content + semantic (local embeddings) + fuzzy matching on project / title / provider, so `kuba cooks` finds the `kuba-cooks` project
 - **"Open in app" deep links** — jump straight from a Threaddy thread into the source app: `codex://threads/<id>` for Codex, `claude://resume?session=<id>` for Claude Code
 - **Live sync** — a file watcher (default-on) picks up new sessions and pin changes within seconds; pin changes trigger a cheap pin-only sync instead of a full reindex
-- **Agent-ready** — a built-in [MCP server](#use-from-agents-mcp) exposes search, get-thread, pinned, and find-related tools to any MCP-capable agent
+- **Agent-ready** — a built-in [MCP server](#use-from-agents-mcp) exposes search, get-thread, pinned, find-related, and handoff tools to any MCP-capable agent
+- **Portable thread packs** — automatic `.threaddy.zip` archives (SQLite index + raw transcripts + checksummed manifest) for machine transfer and archive-backed search
 - **Single compiled binary** — no runtime dependencies; all data stays local
 
 ---
@@ -95,7 +96,11 @@ Open [http://localhost:4821](http://localhost:4821) in your browser. That's it.
 | `threaddy search "<query>"` | Search from the CLI |
 | `threaddy stats` | Print database statistics as JSON |
 | `threaddy doctor [--json]` | Diagnose config, providers, and index state |
-| `threaddy mcp` | Run the MCP server over stdio (for agents — see [below](#use-from-agents-mcp)) |
+| `threaddy mcp [--db=path]` | Run the MCP server over stdio (for agents — see [below](#use-from-agents-mcp)) |
+| `threaddy pack [--output=path]` | Create a portable `.threaddy.zip` archive |
+| `threaddy verify <archive>` | Verify archive manifest + SHA-256 checksums |
+| `threaddy unpack <archive> <dir> [--force]` | Unpack a verified archive for search/MCP |
+| `threaddy handoff <threadId> [--format=md\|json] [--db=path]` | Export provider-neutral context for a new chat |
 
 ### `reindex`
 
@@ -155,6 +160,12 @@ Config is stored at `~/.config/threaddy/config.json`. Run `threaddy init` to cre
     "model": "Xenova/all-MiniLM-L6-v2",
     "mode": "hybrid"
   },
+  "packing": {
+    "enabled": true,
+    "outputDir": "~/.local/share/agent-index/packs",
+    "debounceMs": 30000,
+    "retain": 5
+  },
   "excludes": ["**/node_modules/**", "**/.git/**"]
 }
 ```
@@ -169,6 +180,10 @@ Config is stored at `~/.config/threaddy/config.json`. Run `threaddy init` to cre
 | `semanticSearch.enabled` | `true` | Enable vector embeddings |
 | `semanticSearch.model` | `Xenova/all-MiniLM-L6-v2` | Embedding model (downloaded on first use) |
 | `semanticSearch.mode` | `hybrid` | Default search mode |
+| `packing.enabled` | `true` | Auto-create portable packs after changed-thread indexing |
+| `packing.outputDir` | `~/.local/share/agent-index/packs` | Pack output directory |
+| `packing.debounceMs` | `30000` | Coalesce pack jobs after indexing |
+| `packing.retain` | `5` | Keep N historical packs (+ `latest.threaddy.zip`) |
 | `excludes` | `["**/node_modules/**"]` | Glob patterns to exclude |
 
 ### Custom provider roots
@@ -198,7 +213,7 @@ Indexes session transcripts from `~/.codex/sessions/**.jsonl` and enriches metad
 
 ### Cursor
 
-Indexes composer sessions from `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` (macOS) or the equivalent path on Linux.
+Indexes current agent transcripts from `~/.cursor/projects/*/agent-transcripts/**/*.jsonl` (parent + subagent JSONL), with legacy composer metadata fallback from `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` (macOS) or the equivalent path on Linux.
 
 ---
 
@@ -224,6 +239,7 @@ Threaddy ships a [Model Context Protocol](https://modelcontextprotocol.io) serve
 | `get_thread(threadId, messageLimit?, messageOffset?, includeFullContent?)` | One thread's paginated message timeline (previews by default) |
 | `list_pinned(provider?, limit?)` | Cross-provider pinned threads |
 | `find_related(threadId, limit?)` | Semantically similar threads (via stored embeddings) |
+| `export_thread_handoff(threadId, format?, maxMessages?, includeTools?)` | Provider-neutral markdown/JSON context to seed a **new** chat |
 
 Every result that names a thread includes an `openInApp` field — the deep-link URL (`codex://threads/...`, `claude://resume?session=...`) so the agent can suggest opening the conversation in its source app. Snippets are capped to ~280 chars; full message bodies are only returned when `get_thread` is called with `includeFullContent: true`, to keep agent context lean.
 
@@ -263,10 +279,98 @@ Building from source? Use Bun directly:
 
 The server is read-only and uses the same database as `threaddy serve` — they coexist via SQLite's WAL mode.
 
+Point MCP at an **unpacked pack** on another machine without touching that machine's live index:
+
+```json
+{
+  "mcpServers": {
+    "threaddy-archive": {
+      "command": "threaddy",
+      "args": ["mcp", "--db=/path/to/unpacked/index.sqlite"]
+    }
+  }
+}
+```
+
 ### Example agent usage
 
 > *"Did I solve this kind of bug before? Search my Threaddy archive for `intermittent CI failures`."*
 > → agent calls `search_threads({ query: "intermittent CI failures", mode: "hybrid", limit: 5 })`, picks the relevant hit, opens via the `openInApp` deep link or fetches the timeline with `get_thread`.
+
+> *"Hand me context from that thread so I can continue in Claude."*
+> → agent calls `export_thread_handoff({ threadId, format: "md" })` and pastes the markdown into a new conversation.
+
+---
+
+## Portable thread packs
+
+Threaddy can package your searchable index **and** allowlisted raw provider transcripts into a versioned `.threaddy.zip` for transfer to another machine.
+
+### What a pack contains
+
+| Path | Purpose |
+|---|---|
+| `manifest.json` | Format/parser/schema versions, counts, provenance, omissions, SHA-256 checksums |
+| `index.sqlite` | Consistent SQLite snapshot (via `VACUUM INTO` / serialize — not a live WAL copy) |
+| `raw/<provider>/...` | Host-independent copies of allowlisted transcript artifacts (`.jsonl`, `.json`, …) |
+
+Large/host-specific DBs such as Cursor `state.vscdb` are **omitted** (listed in `manifest.omissions` with a reason).
+
+### Automatic packing
+
+With `packing.enabled` (default `true`) and `threaddy serve` + watch, a successful index that changed files/threads schedules a **debounced, serialized** pack job. Concurrent requests coalesce; pack failures are logged and do **not** roll back indexing. Output lands in `packing.outputDir` with:
+
+- timestamped `threaddy-<iso>.threaddy.zip` files
+- `latest.threaddy.zip` refreshed to the newest pack
+- retention capped by `packing.retain`
+
+### Manual pack / verify / unpack
+
+```bash
+threaddy pack
+threaddy pack --output=~/Desktop/backup.threaddy.zip
+threaddy verify ~/Desktop/backup.threaddy.zip
+threaddy unpack ~/Desktop/backup.threaddy.zip ~/threaddy-restore
+threaddy search "auth bug" --db=~/threaddy-restore/index.sqlite
+threaddy mcp --db=~/threaddy-restore/index.sqlite
+threaddy handoff <threadId> --db=~/threaddy-restore/index.sqlite
+```
+
+`unpack` verifies checksums first, refuses unsafe ZIP paths (zip-slip), and will not overwrite an existing target unless you pass `--force`.
+
+### Machine transfer workflow
+
+1. On machine A: `threaddy reindex` (or let watch sync), then `threaddy pack` (or wait for auto-pack).
+2. Copy `latest.threaddy.zip` (or a timestamped pack) to machine B.
+3. On machine B: `threaddy verify …` then `threaddy unpack … ~/threaddy-archive`.
+4. Search/MCP against the unpacked DB with `--db=…/index.sqlite`.
+
+This does **not** overwrite machine B's live Threaddy index.
+
+### Cross-provider context handoff (supported)
+
+Use `threaddy handoff <threadId>` or MCP `export_thread_handoff` to get chronological messages + provenance suitable for **starting a new thread** in another provider. Paste or attach the markdown as reference material.
+
+### Native import / resume (unsupported)
+
+Threaddy **does not** recreate native Cursor, Claude, or Codex sidebar sessions from packs:
+
+- Cursor has no supported importer for arbitrary agent JSONL into the chat sidebar
+- Claude exports cannot be re-imported as native chats
+- ChatGPT/Codex transfer flows treat exports as reference material, not resumable threads
+- MCP exposes searchable context; it does not invent vendor session IDs
+
+Same-provider recovery from `raw/` is best-effort only (paths/layouts differ by host and app version). Prefer search + handoff.
+
+### Archive security
+
+Packs are **unencrypted by default** and may contain secrets, source code, and personal prompts. Files are written with owner-only permissions when possible (`chmod 600`). Treat packs like backups: encrypt at rest / in transit if you move them off-machine, and do not commit them to git.
+
+### Recovery / rollback
+
+- Keep multiple retained packs; restore by unpacking an older archive to a fresh directory.
+- If an auto-pack fails, indexing continues; fix the cause (disk space, `zip`/`unzip` missing) and run `threaddy pack` manually.
+- To disable automatic packing: set `"packing": { "enabled": false }` in config.
 
 ---
 

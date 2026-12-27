@@ -23,7 +23,7 @@ import {
   toPreview,
 } from "../core/utils/text";
 
-export const CURRENT_PARSER_VERSION = 4;
+export const CURRENT_PARSER_VERSION = 5;
 
 export function providerEnabled(providerEnabled: boolean, root: string, providerId: ProviderId): DiscoveredRoot {
   if (!providerEnabled) {

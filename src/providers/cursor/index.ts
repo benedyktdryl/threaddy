@@ -1,10 +1,26 @@
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { Database } from "bun:sqlite";
 
-import type { AppConfig, CandidateSource, DiscoveredRoot, ExistingSourceRecord, NormalizedThreadBundle } from "../../core/types/domain";
-import { buildPromptFields, emptyBundle, issue, providerEnabled } from "../shared";
-import { safeJsonParse } from "../../core/utils/text";
+import type {
+  AppConfig,
+  CandidateSource,
+  DiscoveredRoot,
+  ExistingSourceRecord,
+  NormalizedMessage,
+  NormalizedThreadBundle,
+} from "../../core/types/domain";
+import { listFilesRecursive, pathExists, safeStat } from "../../core/utils/fs";
+import { safeJsonParse, toPreview } from "../../core/utils/text";
+import {
+  basicShouldReparse,
+  buildPromptFields,
+  buildSummary,
+  emptyBundle,
+  issue,
+  providerEnabled,
+  readJsonLines,
+} from "../shared";
 import type { ProviderAdapter } from "../base";
 
 type CursorHeader = {
@@ -25,8 +41,250 @@ type CursorHeader = {
   };
 };
 
-function getCursorRoot(config: AppConfig): string {
+function getCursorAppSupportRoot(config: AppConfig): string {
   return config.providers.cursor.roots[0] ?? join(homedir(), "Library", "Application Support", "Cursor");
+}
+
+function getCursorProjectsRoot(): string {
+  return join(homedir(), ".cursor", "projects");
+}
+
+/** Best-effort decode of Cursor project slug (`Users-foo-Projects-bar`) into a path. */
+export function decodeCursorProjectSlug(slug: string): { cwd: string | null; projectName: string | null } {
+  const naive = `/${slug.replaceAll("-", "/")}`;
+  if (pathExists(naive)) {
+    return { cwd: naive, projectName: basename(naive) };
+  }
+
+  const projectsMatch = /^Users-([^-]+)-Projects-(.+)$/.exec(slug);
+  if (projectsMatch) {
+    const candidate = join("/Users", projectsMatch[1], "Projects", projectsMatch[2]);
+    if (pathExists(candidate)) {
+      return { cwd: candidate, projectName: basename(candidate) };
+    }
+    return { cwd: null, projectName: projectsMatch[2] };
+  }
+
+  return { cwd: null, projectName: slug };
+}
+
+function extractUserQuery(text: string): string | null {
+  const match = text.match(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/i);
+  return match?.[1]?.trim() ? match[1].trim() : null;
+}
+
+function extractTimestamp(text: string): string | null {
+  const match = text.match(/<timestamp>\s*([^<]+?)\s*<\/timestamp>/i);
+  if (!match?.[1]) return null;
+  const parsed = new Date(match[1].trim());
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+function threadIdFromTranscriptPath(path: string): string {
+  return basename(path, ".jsonl");
+}
+
+function projectSlugFromTranscriptPath(path: string, projectsRoot: string): string | null {
+  if (!path.startsWith(projectsRoot)) return null;
+  const rest = path.slice(projectsRoot.length).replace(/^\//, "");
+  return rest.split("/")[0] || null;
+}
+
+async function listTranscriptCandidates(root: DiscoveredRoot): Promise<CandidateSource[]> {
+  if (root.status !== "ok") return [];
+
+  const files = await listFilesRecursive(root.path);
+  const candidates: CandidateSource[] = [];
+
+  for (const file of files) {
+    if (!file.endsWith(".jsonl")) continue;
+    if (!file.includes("/agent-transcripts/")) continue;
+
+    const fileStat = await safeStat(file);
+    if (!fileStat) continue;
+
+    candidates.push({
+      providerId: "cursor",
+      sourceRootPath: root.path,
+      path: file,
+      type: "jsonl",
+      size: fileStat.size,
+      mtimeMs: fileStat.mtimeMs,
+    });
+  }
+
+  return candidates;
+}
+
+async function parseJsonlTranscript(candidate: CandidateSource): Promise<NormalizedThreadBundle[]> {
+  const lines = await readJsonLines(candidate.path);
+  const fileStat = await safeStat(candidate.path);
+  const updatedAt = fileStat ? new Date(fileStat.mtimeMs).toISOString() : new Date().toISOString();
+  const isSubagent = candidate.path.includes("/subagents/");
+  const threadId = threadIdFromTranscriptPath(candidate.path);
+  const projectsRoot = getCursorProjectsRoot();
+  const projectSlug = projectSlugFromTranscriptPath(candidate.path, projectsRoot);
+  const decoded = projectSlug ? decodeCursorProjectSlug(projectSlug) : { cwd: null, projectName: null };
+
+  const parentDir = isSubagent ? dirname(dirname(candidate.path)) : dirname(candidate.path);
+  const parentId = basename(parentDir);
+  const parentTranscriptPath = join(parentDir, `${parentId}.jsonl`);
+
+  const sourceArtifacts: Array<{ path: string; role: string }> = [{ path: candidate.path, role: "primary" }];
+  if (isSubagent && pathExists(parentTranscriptPath)) {
+    sourceArtifacts.push({ path: parentTranscriptPath, role: "parent-thread" });
+  }
+
+  if (!isSubagent) {
+    const subagentsDir = join(dirname(candidate.path), "subagents");
+    if (pathExists(subagentsDir)) {
+      const subFiles = await listFilesRecursive(subagentsDir);
+      for (const subFile of subFiles) {
+        if (subFile.endsWith(".jsonl")) {
+          sourceArtifacts.push({ path: subFile, role: "subagent-transcript" });
+        }
+      }
+    }
+  }
+
+  const messages: NormalizedMessage[] = [];
+  const issues = [];
+  let ordinal = 0;
+  let toolCallCount = 0;
+  let initialPrompt: string | null = null;
+  let firstTimestamp: string | null = null;
+  let lastTimestamp: string | null = null;
+
+  for (const line of lines) {
+    if (!line.value || typeof line.value !== "object") {
+      if (line.raw.trim()) {
+        issues.push(issue("cursor", candidate.path, "warn", "invalid_json_line", `Invalid JSON at line ${line.line}`));
+      }
+      continue;
+    }
+
+    const record = line.value as Record<string, unknown>;
+    const roleRaw = record.role;
+    if (roleRaw !== "user" && roleRaw !== "assistant") {
+      continue;
+    }
+
+    const message = (record.message as Record<string, unknown> | undefined) ?? {};
+    const content = message.content;
+    const blocks = Array.isArray(content)
+      ? content
+      : typeof content === "string"
+        ? [{ type: "text", text: content }]
+        : [];
+
+    for (const block of blocks) {
+      if (!block || typeof block !== "object") continue;
+      const typed = block as Record<string, unknown>;
+      const blockType = typed.type;
+
+      if (blockType === "text" && typeof typed.text === "string") {
+        const text = typed.text;
+        const ts = extractTimestamp(text);
+        if (ts) {
+          firstTimestamp ??= ts;
+          lastTimestamp = ts;
+        }
+
+        if (roleRaw === "user") {
+          const query = extractUserQuery(text);
+          initialPrompt ??= query ?? (text.trim() ? text : null);
+        }
+
+        messages.push({
+          ordinal,
+          role: roleRaw,
+          kind: "chat",
+          createdAt: ts ?? lastTimestamp ?? updatedAt,
+          contentText: text,
+          contentPreview: toPreview(text, 600),
+          sourceMessageId: null,
+          sourcePath: candidate.path,
+          sourceOffset: line.line,
+          parseStatus: "ok",
+        });
+        ordinal += 1;
+        continue;
+      }
+
+      if (blockType === "tool_use") {
+        toolCallCount += 1;
+        const name = typeof typed.name === "string" ? typed.name : null;
+        const toolCallId = typeof typed.id === "string" ? typed.id : null;
+        const inputText = typed.input !== undefined ? JSON.stringify(typed.input, null, 2) : null;
+        messages.push({
+          ordinal,
+          role: "tool",
+          kind: "tool_call",
+          createdAt: lastTimestamp ?? updatedAt,
+          contentText: inputText,
+          contentPreview: toPreview(inputText, 600),
+          toolName: name,
+          toolCallId,
+          sourceMessageId: toolCallId,
+          sourcePath: candidate.path,
+          sourceOffset: line.line,
+          parseStatus: "ok",
+        });
+        ordinal += 1;
+      }
+    }
+  }
+
+  const summary = buildSummary(messages, 600);
+  const promptFields = buildPromptFields(initialPrompt, messages, 600);
+  const title = promptFields.derivedTitle ?? (isSubagent ? `subagent:${threadId.slice(0, 8)}` : null);
+
+  const bundle: NormalizedThreadBundle = {
+    providerId: "cursor",
+    providerThreadId: threadId,
+    sourceRootPath: candidate.sourceRootPath,
+    sourcePath: candidate.path,
+    sourceType: candidate.type,
+    title,
+    titleSource: promptFields.derivedTitle ? "derived:initial_prompt" : isSubagent ? "cursor:subagent-id" : null,
+    projectName: decoded.projectName ?? (decoded.cwd ? basename(decoded.cwd) : projectSlug),
+    repoPath: decoded.cwd,
+    cwd: decoded.cwd,
+    createdAt: firstTimestamp ?? updatedAt,
+    updatedAt: lastTimestamp ?? updatedAt,
+    isArchived: false,
+    status: issues.some((entry) => entry.severity === "error") ? "partial" : "ok",
+    summary: summary.summary,
+    initialPrompt: promptFields.initialPrompt,
+    initialPromptPreview: promptFields.initialPromptPreview,
+    initialPromptSource: promptFields.initialPrompt ? "cursor:agent-transcripts:user_query" : null,
+    firstUserSnippet: promptFields.firstUserSnippet,
+    lastAssistantSnippet: summary.lastAssistantSnippet,
+    tags: [],
+    capabilities: {
+      messages: true,
+      messageSearch: true,
+      toolCalls: true,
+    },
+    flags: {
+      hasToolCalls: toolCallCount > 0,
+      hasOpaqueTranscript: false,
+      hasSubagents: !isSubagent && sourceArtifacts.some((artifact) => artifact.role === "subagent-transcript"),
+      isSubagent,
+    },
+    metadata: {
+      transcriptFormat: "cursor-agent-transcripts-jsonl",
+      projectSlug,
+      isSubagent,
+      parentThreadId: isSubagent ? parentId : null,
+      subagentCount: sourceArtifacts.filter((artifact) => artifact.role === "subagent-transcript").length,
+    },
+    sourceArtifacts,
+    messages,
+    issues,
+  };
+
+  return [bundle];
 }
 
 function decodeValue(value: unknown): string | null {
@@ -76,32 +334,40 @@ export const cursorAdapter: ProviderAdapter = {
   id: "cursor",
   displayName: "Cursor",
   async discover(config) {
-    const root = getCursorRoot(config);
-    return [providerEnabled(config.providers.cursor.enabled, root, "cursor")];
+    const configured = config.providers.cursor.roots;
+    const roots =
+      configured.length > 0 ? configured : [getCursorAppSupportRoot(config), getCursorProjectsRoot()];
+    return roots.map((root) => providerEnabled(config.providers.cursor.enabled, root, "cursor"));
   },
   async listCandidates(root) {
-    const path = join(root.path, "User", "globalStorage", "state.vscdb");
-    return root.status === "ok"
-      ? [
-          {
-            providerId: "cursor",
-            sourceRootPath: root.path,
-            path,
-            type: "sqlite",
-            size: 0,
-            mtimeMs: Date.now(),
-          },
-        ]
-      : [];
-  },
-  async shouldReparse(candidate, existing) {
-    if (!existing) {
-      return true;
+    const candidates: CandidateSource[] = [];
+    const vscdbPath = join(root.path, "User", "globalStorage", "state.vscdb");
+    if (root.status === "ok" && pathExists(vscdbPath)) {
+      const fileStat = await safeStat(vscdbPath);
+      candidates.push({
+        providerId: "cursor",
+        sourceRootPath: root.path,
+        path: vscdbPath,
+        type: "sqlite",
+        size: fileStat?.size ?? 0,
+        mtimeMs: fileStat?.mtimeMs ?? Date.now(),
+      });
     }
 
-    return true;
+    candidates.push(...(await listTranscriptCandidates(root)));
+    return candidates;
+  },
+  async shouldReparse(candidate, existing) {
+    if (candidate.type === "sqlite") {
+      return true;
+    }
+    return basicShouldReparse(candidate, existing);
   },
   async parse(candidate) {
+    if (candidate.type === "jsonl" || candidate.path.endsWith(".jsonl")) {
+      return parseJsonlTranscript(candidate);
+    }
+
     const issues = [];
     const output: NormalizedThreadBundle[] = [];
 

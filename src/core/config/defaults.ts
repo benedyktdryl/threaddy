@@ -29,5 +29,11 @@ export const DEFAULT_CONFIG: AppConfig = {
     enableFts: true,
     mode: "hybrid",
   },
+  packing: {
+    enabled: true,
+    outputDir: "~/.local/share/agent-index/packs",
+    debounceMs: 30000,
+    retain: 5,
+  },
 };
 
