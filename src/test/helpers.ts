@@ -39,5 +39,11 @@ export function testConfig(dbPath: string): AppConfig {
       enableFts: true,
       mode: "hybrid",
     },
+    packing: {
+      enabled: false,
+      outputDir: join(tmpdir(), "threaddy-packs-test"),
+      debounceMs: 50,
+      retain: 3,
+    },
   };
 }

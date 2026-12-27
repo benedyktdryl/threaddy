@@ -1,11 +1,12 @@
 // Threaddy MCP server.
 //
-// Four small tools that expose the aggregated archive of past Codex / Cursor /
+// Five small tools that expose the aggregated archive of past Codex / Cursor /
 // Claude Code conversations to any MCP-compatible agent:
 //   - search_threads — hybrid/keyword/semantic search across all providers
 //   - get_thread     — full message timeline for one thread (paginated)
 //   - list_pinned    — user-pinned threads (imported from each provider's app)
 //   - find_related   — semantically similar threads (reuses stored embeddings)
+//   - export_thread_handoff — provider-neutral transcript for starting a new chat
 //
 // Design rules:
 //   - Every result that names a thread also carries `openInApp` (deep link to
@@ -345,6 +346,38 @@ export async function runMcpServer(db: Database, config: AppConfig): Promise<voi
         };
       });
       return jsonResult({ count: threads.length, threads });
+    },
+  );
+
+  // ---------- export_thread_handoff ----------
+  server.tool(
+    "export_thread_handoff",
+    [
+      "Export a provider-neutral handoff document for one thread. Use this to",
+      "seed a NEW conversation in Cursor, Claude, or Codex with archived",
+      "context. This does NOT recreate a native resumable session — paste or",
+      "attach the markdown as reference material only.",
+    ].join(" "),
+    {
+      threadId: z.string().min(1).describe("Internal thread id (from search_threads / get_thread / etc.)."),
+      format: z.enum(["md", "json"]).optional().describe("Output format (default md)."),
+      maxMessages: z.number().int().min(1).max(500).optional().describe("Max messages to include (default 80)."),
+      includeTools: z.boolean().optional().describe("Include tool_call/tool_result messages (default true)."),
+    },
+    async ({ threadId, format = "md", maxMessages, includeTools }) => {
+      const { buildThreadHandoff } = await import("../archive/handoff");
+      try {
+        const payload = buildThreadHandoff(db, threadId, { maxMessages, includeTools });
+        if (format === "json") return jsonResult(payload);
+        return {
+          content: [{ type: "text" as const, text: payload.markdown }],
+        };
+      } catch (error) {
+        return jsonResult({
+          error: error instanceof Error ? error.message : String(error),
+          threadId,
+        });
+      }
     },
   );
 

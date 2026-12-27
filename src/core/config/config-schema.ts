@@ -89,6 +89,12 @@ export const configSchema = z.object({
     chunkOverlap: nonNegIntSchema,
     enableFts: z.boolean(),
   }),
+  packing: z.object({
+    enabled: z.boolean(),
+    outputDir: absPathSchema,
+    debounceMs: nonNegIntSchema,
+    retain: posIntSchema("Retain"),
+  }),
 });
 
 export type ConfigFormData = z.infer<typeof configSchema>;

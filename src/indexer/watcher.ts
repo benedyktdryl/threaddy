@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { logger } from "../core/logging/logger";
 import type { AppConfig } from "../core/types/domain";
 import { runIndex, scanProviders } from "./pipeline/indexer";
+import { PackScheduler } from "../archive/schedule";
 import { syncPins, pinWatchPaths } from "./pins/sync-pins";
 
 type SyncEvent =
@@ -21,11 +22,14 @@ export class SyncManager {
   private pinDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private watchers: FSWatcher[] = [];
   private encoder = new TextEncoder();
+  private packScheduler: PackScheduler;
 
   constructor(
     private db: Database,
     private config: AppConfig,
-  ) {}
+  ) {
+    this.packScheduler = new PackScheduler(db, config);
+  }
 
   subscribe(): ReadableStream<Uint8Array> {
     let controller!: ReadableStreamDefaultController<Uint8Array>;
@@ -67,6 +71,9 @@ export class SyncManager {
     this.broadcast({ type: "start" });
     try {
       const summary = await runIndex(this.db, this.config);
+      if (summary.filesChanged > 0 || summary.threadsUpserted > 0) {
+        this.packScheduler.requestPack("index-changed");
+      }
       this.broadcast({ type: "done", newThreads: summary.threadsUpserted });
     } catch (err) {
       logger.error("sync_error", { err });
@@ -87,7 +94,9 @@ export class SyncManager {
     if (this.pinDebounceTimer) clearTimeout(this.pinDebounceTimer);
     // Pin-watch dirs churn on any app activity, so debounce more loosely than
     // transcripts — the actual pin set rarely changes.
-    const delay = Math.max(this.config.watch.debounceMs, 3000);
+    // Cursor workspaceStorage fires continuously while the app is open; 10s is
+    // enough for pins and keeps the log/CPU quiet.
+    const delay = Math.max(this.config.watch.debounceMs, 10_000);
     this.pinDebounceTimer = setTimeout(() => {
       try {
         syncPins(this.db);
@@ -102,8 +111,11 @@ export class SyncManager {
   // actually holds conversation data.
   private transcriptWatchDir(providerId: string, rootPath: string): string {
     if (providerId === "cursor") {
+      // App Support root: only the shared composer DB changes matter.
       const narrowed = join(rootPath, "User", "globalStorage");
       if (existsSync(narrowed)) return narrowed;
+      // ~/.cursor/projects root: watch agent-transcripts trees directly.
+      return rootPath;
     }
     return rootPath;
   }

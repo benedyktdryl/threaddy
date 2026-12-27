@@ -19,11 +19,19 @@ Commands:
   init
   scan [--json]
   reindex [providerId] [--semantic]
-  search "<query>" [--mode=hybrid|semantic|keyword]
-  stats
+  search "<query>" [--mode=hybrid|semantic|keyword] [--db=path]
+  stats [--db=path]
   doctor [--json]
   serve
-  mcp                              Run the MCP server over stdio (for agents)
+  mcp [--db=path]                  Run the MCP server over stdio (for agents)
+  pack [--output=path]             Create a portable .threaddy.zip archive
+  verify <archive>                 Verify archive checksums/manifest
+  unpack <archive> <dir> [--force] Unpack a verified archive for search/MCP
+  handoff <threadId> [--format=md|json] [--db=path]
+                                   Export portable context for another agent
+
+Global:
+  --db=path                        Use an unpacked archive index (or other sqlite)
 `);
 }
 
@@ -31,9 +39,14 @@ function printJson(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }
 
-async function withDb<T>(cwd: string, fn: (db: Database) => Promise<T>): Promise<T> {
+function getDbOverride(flags: string[]): string | null {
+  const flag = flags.find((f) => f.startsWith("--db="));
+  return flag ? flag.slice("--db=".length) : null;
+}
+
+async function withDb<T>(cwd: string, fn: (db: Database) => Promise<T>, dbOverride?: string | null): Promise<T> {
   const config = await loadConfig(cwd);
-  const db = await openDatabase(config.dbPath);
+  const db = await openDatabase(dbOverride || config.dbPath);
   try {
     return await fn(db);
   } finally {
@@ -83,9 +96,9 @@ async function commandReindex(
   }
 }
 
-async function commandSearch(cwd: string, query: string, mode: SearchMode): Promise<void> {
+async function commandSearch(cwd: string, query: string, mode: SearchMode, dbOverride?: string | null): Promise<void> {
   const config = await loadConfig(cwd);
-  const db = await openDatabase(config.dbPath);
+  const db = await openDatabase(dbOverride || config.dbPath);
   try {
     const results = await hybridSearch(db, query, mode, config.semanticSearch.model, 20);
     printJson(results);
@@ -94,10 +107,10 @@ async function commandSearch(cwd: string, query: string, mode: SearchMode): Prom
   }
 }
 
-async function commandStats(cwd: string): Promise<void> {
+async function commandStats(cwd: string, dbOverride?: string | null): Promise<void> {
   await withDb(cwd, async (db) => {
     printJson(getDashboardStats(db));
-  });
+  }, dbOverride);
 }
 
 async function commandDoctor(cwd: string, asJson: boolean): Promise<void> {
@@ -147,11 +160,72 @@ async function commandDoctor(cwd: string, asJson: boolean): Promise<void> {
 // MCP-capable client (Claude Desktop, Codex, etc.) — the client spawns this
 // process and talks JSON-RPC over its stdin/stdout. We intentionally do NOT
 // log to stdout (which is the transport); the SDK handles framing.
-async function commandMcp(cwd: string): Promise<void> {
+async function commandMcp(cwd: string, dbOverride?: string | null): Promise<void> {
   const config = await loadConfig(cwd);
-  const db = await openDatabase(config.dbPath);
+  const db = await openDatabase(dbOverride || config.dbPath);
   const { runMcpServer } = await import("../mcp/server");
   await runMcpServer(db, config);
+}
+
+async function commandPack(cwd: string, outputFlag?: string): Promise<void> {
+  const config = await loadConfig(cwd);
+  const db = await openDatabase(config.dbPath);
+  try {
+    const { mkdir } = await import("node:fs/promises");
+    const { createThreadPack, defaultPackOutputPath, retainPacks } = await import("../archive/pack");
+    const outputDir = config.packing.outputDir;
+    await mkdir(outputDir, { recursive: true });
+    const outputPath = outputFlag || defaultPackOutputPath(outputDir);
+    const result = await createThreadPack({
+      db,
+      sourceDbPath: config.dbPath,
+      outputPath,
+    });
+    const removed = await retainPacks(outputDir, config.packing.retain);
+    printJson({
+      archivePath: result.archivePath,
+      bytes: result.bytes,
+      counts: result.manifest.counts,
+      omissions: result.manifest.omissions.length,
+      removed,
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function commandVerify(archivePath: string): Promise<void> {
+  const { verifyThreadPack } = await import("../archive/verify");
+  const result = await verifyThreadPack(archivePath);
+  printJson(result);
+  if (!result.ok) process.exit(1);
+}
+
+async function commandUnpack(archivePath: string, targetDir: string, force: boolean): Promise<void> {
+  const { unpackThreadPack } = await import("../archive/unpack");
+  const result = await unpackThreadPack({ archivePath, targetDir, force });
+  printJson(result);
+}
+
+async function commandHandoff(
+  cwd: string,
+  threadId: string,
+  format: "md" | "json",
+  dbOverride?: string | null,
+): Promise<void> {
+  await withDb(
+    cwd,
+    async (db) => {
+      const { buildThreadHandoff } = await import("../archive/handoff");
+      const payload = buildThreadHandoff(db, threadId);
+      if (format === "json") {
+        printJson(payload);
+      } else {
+        process.stdout.write(`${payload.markdown}\n`);
+      }
+    },
+    dbOverride,
+  );
 }
 
 async function commandServe(cwd: string): Promise<void> {
@@ -193,8 +267,13 @@ export async function runCli(args: string[], cwd: string): Promise<void> {
   const positional = rest.filter((a) => !a.startsWith("--"));
   const asJson = flags.includes("--json");
   const semanticOnly = flags.includes("--semantic");
+  const force = flags.includes("--force");
   const modeFlag = flags.find((f) => f.startsWith("--mode="));
   const mode = (modeFlag ? modeFlag.split("=")[1] : "hybrid") as SearchMode;
+  const outputFlag = flags.find((f) => f.startsWith("--output="))?.slice("--output=".length);
+  const formatFlag = flags.find((f) => f.startsWith("--format="))?.slice("--format=".length);
+  const format = (formatFlag === "json" ? "json" : "md") as "md" | "json";
+  const dbOverride = getDbOverride(flags);
 
   switch (command) {
     case "--version":
@@ -216,13 +295,13 @@ export async function runCli(args: string[], cwd: string): Promise<void> {
       return;
     case "search":
       if (!positional[0]) {
-        process.stderr.write("Usage: threaddy search \"<query>\" [--mode=hybrid|semantic|keyword]\n");
+        process.stderr.write("Usage: threaddy search \"<query>\" [--mode=hybrid|semantic|keyword] [--db=path]\n");
         process.exit(1);
       }
-      await commandSearch(cwd, positional[0], mode);
+      await commandSearch(cwd, positional[0], mode, dbOverride);
       return;
     case "stats":
-      await commandStats(cwd);
+      await commandStats(cwd, dbOverride);
       return;
     case "doctor":
       await commandDoctor(cwd, asJson);
@@ -231,7 +310,31 @@ export async function runCli(args: string[], cwd: string): Promise<void> {
       await commandServe(cwd);
       return;
     case "mcp":
-      await commandMcp(cwd);
+      await commandMcp(cwd, dbOverride);
+      return;
+    case "pack":
+      await commandPack(cwd, outputFlag);
+      return;
+    case "verify":
+      if (!positional[0]) {
+        process.stderr.write("Usage: threaddy verify <archive.threaddy.zip>\n");
+        process.exit(1);
+      }
+      await commandVerify(positional[0]);
+      return;
+    case "unpack":
+      if (!positional[0] || !positional[1]) {
+        process.stderr.write("Usage: threaddy unpack <archive.threaddy.zip> <targetDir> [--force]\n");
+        process.exit(1);
+      }
+      await commandUnpack(positional[0], positional[1], force);
+      return;
+    case "handoff":
+      if (!positional[0]) {
+        process.stderr.write("Usage: threaddy handoff <threadId> [--format=md|json] [--db=path]\n");
+        process.exit(1);
+      }
+      await commandHandoff(cwd, positional[0], format, dbOverride);
       return;
     default:
       printHelp();
